@@ -1,0 +1,13 @@
+# Private folder delete routing correction
+
+Date: 2026-11-29 (Asia/Saigon). User authorization: explicitly requested implementing the previously investigated private-folder deletion fix. Scope: frontend routing/refresh and regression coverage; no authorization weakening or database migration.
+
+Root cause: DepartmentFilesView's ordinary-folder delete button passed a Folder ID to deleteTenantFileApi, which calls DELETE /api/files/{id}. The file ACL lookup cannot resolve a database folder, causing the generic authorization/state-changed response. The existing Employee ordinary-folder action already used folderApi.trashFolder and DELETE /api/folders/{id}; its reported live discrepancy was not separately reproduced from a network trace.
+
+Shadow plan/action: identify database folders explicitly at the Department Admin menu, dispatch their deletion to folderApi.trashFolder and retain the file endpoint for FileEntry resources, including ZIP-backed folder packages. Preserve confirmation, subtree soft-delete, handover/ownership restrictions, refresh and error reporting. Employee folder deletion refreshes both folders and files to remove stale child items after subtree trashing. Both portals surface server error/error-list/message details instead of masking them with a file-only message.
+
+Regression coverage in frontend FolderSharingMenus.test.tsx clicks the Employee folder menu in grid and list views, confirms the folder endpoint and absence of the file callback, clicks the actual Department Admin folder delete action and verifies refreshed listing removal, and verifies ZIP-backed folder packages still use the file endpoint. Existing folderApi route contracts remain covered.
+
+Verification: frontend full suite 150 passing tests; production build passed (existing bundle-size warning). Backend drive-trash/access regression subset: 32 passed. Frontend type checking still reports the same 5 baseline errors recorded in ../share-file/FOLDER-SHARING-UI.md (TenantContext/AuthUser, duplicate StorageGrowthPoint export, Standard/TenantPlan). No new diagnostics from the fix. No source/configuration/database/cloud changes outside this task and the already-authorized folder-sharing work; no commit/deployment or live browser certification. Final human acceptance not supplied.
+
+After refreshing/restarting the frontend, an ordinary personal-folder deletion must send DELETE /api/folders/{folderId}; uploaded ZIP folder packages must send DELETE /api/files/{packageFileId}. Existing backend guards continue to reject another user's folder or a locked handover folder. No API restart or migration is required specifically for this frontend routing correction.

@@ -1,0 +1,168 @@
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/api/Dockerfile
+    container_name: clouddms-api
+    networks: [default, search-internal]
+    ports:
+      - "5000:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - Database__InitializeOnStartup=false
+      - Cors__AllowedOrigins__0=http://localhost:3000
+      - ConnectionStrings__DefaultConnection=Server=mysql;Port=3306;Database=clouddms;User=root;Password=${DB_PASSWORD:-RootPass@123};
+      - SecurityRedis__ConnectionString=redis:6379,abortConnect=false
+      - JwtSettings__SecretKey=${JWT_SECRET:-SuperSecretJwtKeyWith32CharactersMin!}
+      - JwtSettings__Issuer=CloudDMS
+      - JwtSettings__Audience=CloudDMSUsers
+      - JwtSettings__ExpirationMinutes=15
+      - EmailSettings__SmtpHost=${EMAIL_SMTP_HOST:-smtp.gmail.com}
+      - EmailSettings__SenderEmail=${EMAIL_SENDER}
+      - EmailSettings__Password=${EMAIL_PASSWORD}
+      - GoogleAuth__ClientId=${GOOGLE_CLIENT_ID}
+      - GoogleAuth__ClientSecret=${GOOGLE_CLIENT_SECRET}
+      - ClamAV__Host=clamav
+      - ClamAV__Port=3310
+      - ClamAV__Enabled=true
+      - SearchIndex__TokenizerEndpoint=http://embedding:8001/
+      - Embedding__Endpoint=http://embedding:8001/
+      - Embedding__SharedSecret=${EMBEDDING_SHARED_SECRET:?EMBEDDING_SHARED_SECRET must be set}
+      - Qdrant__Endpoint=http://qdrant:6333/
+      - AiChat__Enabled=true
+      - AiChat__Endpoint=http://ai-chat:8010/
+      - AiChat__SharedSecret=${AI_CHAT_SHARED_SECRET:?AI_CHAT_SHARED_SECRET must be set}
+      - AiChat__Model=qwen2.5:3b
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clamav:
+        condition: service_started
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    container_name: clouddms-mysql
+    ports:
+      - "3306:3306"
+    environment:
+      - MYSQL_ROOT_PASSWORD=${DB_PASSWORD:-RootPass@123}
+      - MYSQL_DATABASE=clouddms
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_PASSWORD:-RootPass@123}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: clouddms-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  clamav:
+    image: clamav/clamav:latest
+    container_name: clouddms-clamav
+    ports:
+      - "3310:3310"
+    restart: unless-stopped
+
+  embedding:
+    build:
+      context: ../services/embedding
+      dockerfile: ../../deploy/embedding/Dockerfile
+    networks: [search-internal]
+    environment:
+      - INTERNAL_SHARED_SECRET=${EMBEDDING_SHARED_SECRET:?EMBEDDING_SHARED_SECRET must be set}
+    read_only: true
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 64
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.19.2@sha256:b7b0444c4c351c970b98e90a6f89c2ee4287c65b44e52b4cb503fa5b2aa927ad
+    networks: [search-internal]
+    volumes: ["qdrant-data:/qdrant/storage"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 128
+    restart: unless-stopped
+
+  ai-chat:
+    build:
+      context: ../services/ai-chat
+      dockerfile: ../../deploy/ai-chat/Dockerfile
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8010"]
+    networks: [search-internal]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - INTERNAL_SHARED_SECRET=${AI_CHAT_SHARED_SECRET:?AI_CHAT_SHARED_SECRET must be set}
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - DEFAULT_OLLAMA_MODEL=qwen2.5:3b
+    volumes:
+      - ../services/ai-chat/app.py:/app/app.py:ro
+      - ../services/ai-chat/prompt_builder.py:/app/prompt_builder.py:ro
+    ports:
+      - "127.0.0.1:8010:8010"
+    read_only: true
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 64
+    restart: unless-stopped
+
+  # LocalStack khong dung duoc lam buffer: community edition khong luu S3 qua restart nen
+  # restart la mat sach phan da staging, va 512m khong du cho ranged read co GB.
+  # Image build tu deploy/minio/Dockerfile vi minio/minio tren Docker Hub va quay.io deu can login.
+  minio-buffer:
+    build:
+      context: ./minio
+    image: cloud-dms-minio-tests:2025-10-15
+    container_name: clouddms-minio-buffer
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    # Chạy với uid/gid 65532:65532 khớp với quyền /data trong deploy/minio/Dockerfile
+    # để không cần CAP_DAC_OVERRIDE khi bật cap_drop: [ALL].
+    user: "65532:65532"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin123
+    volumes:
+      - minio_buffer_data:/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    restart: unless-stopped
+
+networks:
+  search-internal:
+    internal: true
+
+volumes:
+  qdrant-data:
+  mysql-data:
+  minio_buffer_data:

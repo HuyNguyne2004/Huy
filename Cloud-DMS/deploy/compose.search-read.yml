@@ -1,0 +1,139 @@
+# Mẫu triển khai riêng; không dùng docker-compose.yml cũ cho production.
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/api/Dockerfile
+    env_file: ${CLOUD_DMS_ENV_FILE:?Đặt đường dẫn file cấu hình bí mật ngoài repository}
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_HTTPS_PORTS: "8443"
+      ASPNETCORE_HTTP_PORTS: ""
+      Database__InitializeOnStartup: "false"
+      SearchIndex__TokenizerEndpoint: http://embedding:8001/
+      Embedding__Endpoint: http://embedding:8001/
+      Embedding__SharedSecret: ${EMBEDDING_SHARED_SECRET:?Cấp từ secret store, trùng INTERNAL_SHARED_SECRET của service embedding}
+      Qdrant__Endpoint: http://qdrant:6333/
+      # API tự PUT part lên MinIO qua mạng backend nên dùng tên service, không cần publish cổng 9000.
+      MinioBuffer__Endpoint: http://minio:9000
+      MinioBuffer__AccessKey: ${MINIO_ROOT_USER:?Cấp từ secret store}
+      MinioBuffer__SecretKey: ${MINIO_ROOT_PASSWORD:?Cấp từ secret store}
+      DataProtection__KeyRingPath: /keys
+      DataProtection__CertificatePath: /run/secrets/data-protection.pfx
+    depends_on: [minio]
+    ports: ["127.0.0.1:8443:8443"]
+    volumes:
+      - keys:/keys
+      - ${DATA_PROTECTION_CERTIFICATE_FILE:?Đặt file chứng chỉ PFX ngoài repository}:/run/secrets/data-protection.pfx:ro
+    networks: [backend, egress]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp:size=256m,noexec,nosuid,nodev"]
+    mem_limit: 2g
+    pids_limit: 128
+    restart: unless-stopped
+  mysql:
+    image: mysql:8.0.36
+    environment:
+      MYSQL_DATABASE: clouddms
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Cấp từ secret store}
+    volumes: ["mysql:/var/lib/mysql"]
+    networks: [backend]
+    restart: unless-stopped
+  redis:
+    image: redis:7.4-alpine
+    command: ["sh", "-c", "exec redis-server /usr/local/etc/redis/redis.conf --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Cấp từ secret store}
+    volumes: ["./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro", "redis:/data"]
+    networks: [backend]
+    restart: unless-stopped
+  minio:
+    build: ./minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Cấp từ secret store}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Cấp từ secret store}
+    # Image scratch không có shell/curl nên không khai báo healthcheck được; API tự tạo bucket
+    # và tự thử lại khi MinIO chưa sẵn sàng. uid/gid khớp quyền /data trong deploy/minio/Dockerfile.
+    command: ["server", "/data", "--console-address", "127.0.0.1:9001"]
+    user: "65532:65532"
+    volumes: ["objects:/data"]
+    networks: [backend]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    restart: unless-stopped
+  clamav:
+    image: ${CLAMAV_IMAGE:?Cấp image ClamAV đã pin digest và kiểm tra coverage}
+    volumes: ["./clamav/clamd.conf:/etc/clamav/clamd.conf:ro", "signatures:/var/lib/clamav"]
+    networks: [backend]
+    mem_limit: 2g
+    restart: unless-stopped
+  embedding:
+    build:
+      context: ../services/embedding
+      dockerfile: ../../deploy/embedding/Dockerfile
+    environment:
+      INTERNAL_SHARED_SECRET: ${EMBEDDING_SHARED_SECRET:?Cấp từ secret store, trùng Embedding__SharedSecret của API}
+    networks: [backend]
+    read_only: true
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 64
+    restart: unless-stopped
+  qdrant:
+    image: qdrant/qdrant:v1.19.2@sha256:b7b0444c4c351c970b98e90a6f89c2ee4287c65b44e52b4cb503fa5b2aa927ad
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Cấp từ secret store, trùng Qdrant__ApiKey của API}
+    volumes: ["vectors:/qdrant/storage"]
+    networks: [backend]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 128
+    restart: unless-stopped
+  ollama:
+    image: ollama/ollama:0.6.8
+    volumes: ["ollama-models:/root/.ollama"]
+    networks: [backend, egress]
+    mem_limit: 6g
+    cpus: 4
+    restart: unless-stopped
+  ai-chat:
+    build:
+      context: ../services/ai-chat
+      dockerfile: ../../deploy/ai-chat/Dockerfile
+    command: ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8010"]
+    environment:
+      INTERNAL_SHARED_SECRET: ${AI_CHAT_SHARED_SECRET:?Cấp từ secret store, trùng AiChat__SharedSecret của API}
+      OLLAMA_BASE_URL: http://ollama:11434
+      DEFAULT_OLLAMA_MODEL: qwen2.5:3b
+    networks: [backend]
+    depends_on: [ollama]
+    read_only: true
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 64
+    restart: unless-stopped
+networks:
+  backend:
+    internal: true
+  egress: {}
+volumes:
+  keys: {}
+  mysql: {}
+  redis: {}
+  objects: {}
+  signatures: {}
+  vectors: {}
+  ollama-models: {}
